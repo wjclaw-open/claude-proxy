@@ -273,6 +273,30 @@ def create_app():
     app.router.add_get("/", handle_health)
     return app
 
+async def check_relay_health():
+    """启动时检查中转站是否可达。"""
+    headers = {"Authorization": f"Bearer {RELAY_API_KEY}"}
+    url = RELAY_BASE_URL.rstrip("/v1").rstrip("/") + "/models"
+    try:
+        async with ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    models = [m["id"] for m in data.get("data", []) if "id" in m]
+                    if RELAY_MODEL in models:
+                        print(f"  [OK] 中转站连接正常，模型 {RELAY_MODEL} 已确认")
+                    else:
+                        print(f"  [!] 中转站连接正常，但 {RELAY_MODEL} 未在模型列表中")
+                        if models:
+                            print(f"      可用模型示例: {', '.join(models[:5])}")
+                else:
+                    print(f"  [!] 中转站访问异常: HTTP {resp.status}")
+    except Exception as e:
+        print(f"  [!] 中转站连接失败: {e}")
+        print(f"  [!] 中转站地址: {RELAY_BASE_URL}")
+        print(f"  [!] 请检查 config.env 中的 RELAY_BASE_URL 和 RELAY_API_KEY")
+
+
 def main():
     print("=" * 60)
     print("  Claude Code 中转代理服务器")
@@ -280,7 +304,12 @@ def main():
     print(f"  代理地址: http://127.0.0.1:{PROXY_PORT}")
     print(f"  中转站:   {RELAY_BASE_URL}")
     print(f"  模型:     {RELAY_MODEL}")
-    print("=" * 60)
+    print("-" * 60)
+    if RELAY_API_KEY:
+        asyncio.run(check_relay_health())
+    else:
+        print("  [!] RELAY_API_KEY 未配置，跳过健康检查")
+    print("-" * 60)
     print()
     print("使用方法:")
     print(f"  set ANTHROPIC_BASE_URL=http://127.0.0.1:{PROXY_PORT}")

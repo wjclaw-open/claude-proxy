@@ -11,8 +11,17 @@ if errorlevel 1 (
 )
 echo [OK] Python 可用
 
-:: 读取配置
-set PROXY_PORT=8765
+:: 从 config.env 读取配置
+for /f "usebackq tokens=* delims=" %%a in ("%~dp0config.env") do (
+    for /f "tokens=1,2 delims==" %%b in ("%%a") do (
+        if /i "%%b"=="RELAY_MODEL" set RELAY_MODEL=%%c
+        if /i "%%b"=="PROXY_PORT" set RELAY_PORT=%%c
+    )
+)
+if "%RELAY_MODEL%"=="" set RELAY_MODEL=z-ai/glm-5.1
+if "%RELAY_PORT%"=="" set RELAY_PORT=8765
+
+set PROXY_PORT=%RELAY_PORT%
 set PROXY_URL=http://127.0.0.1:%PROXY_PORT%
 
 :: 备份 settings.json
@@ -27,7 +36,7 @@ copy /Y "%SETTINGS%" "%BACKUP%" >nul 2>&1
 echo [OK] settings.json 已备份
 
 :: 用 python 自动改 settings.json
-python -c "import json; p=r'%SETTINGS%'; cfg=json.load(open(p,'r',encoding='utf-8')); cfg['env']={'ANTHROPIC_BASE_URL':r'%PROXY_URL%','ANTHROPIC_AUTH_TOKEN':'dummy-proxy-key','ANTHROPIC_MODEL':'z-ai/glm-5.1','ANTHROPIC_DEFAULT_SONNET_MODEL':'z-ai/glm-5.1','ANTHROPIC_DEFAULT_OPUS_MODEL':'z-ai/glm-5.1','ANTHROPIC_DEFAULT_HAIKU_MODEL':'z-ai/glm-5.1'}; json.dump(cfg,open(p,'w',encoding='utf-8'),indent=2,ensure_ascii=False); print('[OK] settings.json 已更新')"
+python -c "import json; p=r'%SETTINGS%'; cfg=json.load(open(p,'r',encoding='utf-8')); model=r'%RELAY_MODEL%'; cfg['env']={'ANTHROPIC_BASE_URL':r'%PROXY_URL%','ANTHROPIC_AUTH_TOKEN':'dummy-proxy-key','ANTHROPIC_MODEL':model,'ANTHROPIC_DEFAULT_SONNET_MODEL':model,'ANTHROPIC_DEFAULT_OPUS_MODEL':model,'ANTHROPIC_DEFAULT_HAIKU_MODEL':model}; json.dump(cfg,open(p,'w',encoding='utf-8'),indent=2,ensure_ascii=False); print('[OK] settings.json 已更新')"
 if errorlevel 1 (
     echo [ERROR] 更新 settings.json 失败
     pause
@@ -43,7 +52,7 @@ timeout /t 2 >nul
 echo [2/2] 启动 Claude Code...
 echo.
 echo   代理: %PROXY_URL%
-echo   模型: z-ai/glm-5.1
+echo   模型: %RELAY_MODEL%
 echo.
 claude
 
