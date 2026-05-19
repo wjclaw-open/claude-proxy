@@ -37,9 +37,9 @@ _config = load_config()
 def get(key, default):
     return os.environ.get(key, _config.get(key, default))
 
-RELAY_BASE_URL = get("RELAY_BASE_URL", "https://one-api-production-883e.up.railway.app/v1")
+RELAY_BASE_URL = get("RELAY_BASE_URL", "https://integrate.api.nvidia.com/v1")
 RELAY_API_KEY = get("RELAY_API_KEY", "")
-RELAY_MODEL = get("RELAY_MODEL", "z-ai/glm-5.1")
+RELAY_MODEL = get("RELAY_MODEL", "deepseek-v3-250324")
 PROXY_PORT = int(get("PROXY_PORT", "8765"))
 DEBUG = get("DEBUG", "0") == "1"
 
@@ -109,7 +109,7 @@ def convert_openai_to_anthropic(resp, model="claude-proxy"):
     content = []
     if msg.get("content"):
         content.append({"type": "text", "text": msg["content"]})
-    for tc in msg.get("tool_calls", []):
+    for tc in msg.get("tool_calls") or []:
         fn = tc.get("function", {})
         try:
             args = json.loads(fn.get("arguments", "{}"))
@@ -187,14 +187,16 @@ async def handle_messages(request):
     model = body.get("model", "claude-sonnet-4-20250514")
     stream = body.get("stream", False)
     openai_body = convert_anthropic_to_openai(body)
+    # 始终以非流式请求上游（许多中转站不支持流式或流式格式不标准）
+    openai_body["stream"] = False
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {RELAY_API_KEY}"}
     url = f"{RELAY_BASE_URL}/chat/completions"
 
     try:
         session = aiohttp.ClientSession()
-        resp = await session.post(url, json=openai_body, headers=headers, timeout=None)
+        resp = await session.post(url, json=openai_body, headers=headers, timeout=aiohttp.ClientTimeout(total=300))
         if stream:
-            return await handle_stream(session, resp, model, request)
+            return await handle_stream_from_normal(session, resp, model, request)
         return await handle_normal(session, resp, model)
     except Exception as e:
         return web.json_response({"type": "error", "error": {"type": "api_error", "message": str(e)}}, status=502)
@@ -210,6 +212,72 @@ async def handle_normal(session, resp, model):
     if resp.status != 200:
         return web.json_response({"type": "error", "error": {"type": "api_error", "message": data.get("error", {}).get("message", str(data))}}, status=resp.status)
     return web.json_response(convert_openai_to_anthropic(data, model))
+
+async def handle_stream_from_normal(session, resp, model, request):
+    """将上游非流式响应转换为 Anthropic SSE 流式格式返回。"""
+    try:
+        data = await resp.json()
+    except:
+        t = await resp.text()
+        await session.close()
+        return web.json_response({"type": "error", "error": {"type": "api_error", "message": t[:200]}}, status=502)
+    await session.close()
+
+    if resp.status != 200:
+        msg = data.get("error", {}).get("message", str(data)) if isinstance(data, dict) else str(data)
+        return web.json_response({"type": "error", "error": {"type": "api_error", "message": msg}}, status=resp.status)
+
+    # 解析 OpenAI 响应
+    choices = data.get("choices", [])
+    u = data.get("usage", {})
+    in_tok = u.get("prompt_tokens", 0)
+    out_tok = u.get("completion_tokens", 0)
+
+    msg_content = ""
+    tool_calls = []
+    finish_reason = "stop"
+    if choices:
+        ch = choices[0]
+        msg = ch.get("message", {})
+        msg_content = msg.get("content", "") or ""
+        tool_calls = msg.get("tool_calls", []) or []
+        finish_reason = ch.get("finish_reason", "stop")
+
+    sm = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use", "function_call": "tool_use"}
+    stop_reason = sm.get(finish_reason, "end_turn")
+
+    sr = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive"})
+    await sr.prepare(request)
+
+    msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+
+    # message_start
+    await sse(sr, {"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant", "content": [], "model": model, "stop_reason": None, "usage": {"input_tokens": in_tok, "output_tokens": 0}}})
+
+    # 文本内容
+    if msg_content:
+        await sse(sr, {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": msg_content}})
+        await sse(sr, {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": msg_content}})
+        await sse(sr, {"type": "content_block_stop", "index": 0})
+
+    # 工具调用
+    for i, tc in enumerate(tool_calls):
+        fn = tc.get("function", {})
+        try:
+            args = json.loads(fn.get("arguments", "{}"))
+        except:
+            args = {}
+        idx = i + (1 if msg_content else 0)
+        tool_id = tc.get("id", f"toolu_{uuid.uuid4().hex[:24]}")
+        await sse(sr, {"type": "content_block_start", "index": idx, "content_block": {"type": "tool_use", "id": tool_id, "name": fn.get("name", "unknown"), "input": {}}})
+        await sse(sr, {"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": json.dumps(args, ensure_ascii=False)}})
+        await sse(sr, {"type": "content_block_stop", "index": idx})
+
+    # 结束
+    await sse(sr, {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"output_tokens": out_tok}})
+    await sse(sr, {"type": "message_stop"})
+    await sr.write_eof()
+    return sr
 
 async def handle_stream(session, resp, model, request):
     if resp.status != 200:

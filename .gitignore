@@ -6,3 +6,4 @@ proxy.log
 .env
 *.pyc
 .DS_Store
+.claude/
