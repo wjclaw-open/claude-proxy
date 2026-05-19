@@ -13,6 +13,7 @@ import os
 import sys
 from pathlib import Path
 from aiohttp import web, ClientSession
+import aiohttp
 
 # ============================================================
 # 加载配置文件 config.env（与 proxy.py 同目录）
@@ -190,7 +191,7 @@ async def handle_messages(request):
     url = f"{RELAY_BASE_URL}/chat/completions"
 
     try:
-        session = ClientSession()
+        session = aiohttp.ClientSession()
         resp = await session.post(url, json=openai_body, headers=headers, timeout=None)
         if stream:
             return await handle_stream(session, resp, model, request)
@@ -278,7 +279,7 @@ async def check_relay_health():
     headers = {"Authorization": f"Bearer {RELAY_API_KEY}"}
     url = RELAY_BASE_URL.rstrip("/v1").rstrip("/") + "/models"
     try:
-        async with ClientSession() as session:
+        async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 if resp.status == 200:
                     data = await resp.json()
